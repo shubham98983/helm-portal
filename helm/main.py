@@ -9,13 +9,14 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictStr
 
 from helm.auth import SESSION_SECONDS, current_user, login, role_at_least
 from helm.config import ConfigError, load_config
@@ -29,8 +30,10 @@ from helm.logic import (
     detect_ai_pr,
     is_bot_author,
     issue_column,
+    my_review_items,
     required_approvers,
 )
+from helm.snapshot import SnapshotGitHubClient, SnapshotStore
 from helm.store import Store
 from helm.sync import SyncService
 
@@ -50,6 +53,11 @@ class SecurityMiddleware:
         request = Request(scope, receive)
         state = request.app.state
         path = request.url.path
+        local_feature = (
+            path == "/api/me/reviews"
+            or (path.startswith("/api/prs/") and path.endswith("/notes"))
+            or (path.startswith("/api/audit/") and path.endswith("/signoff"))
+        )
         public = path in {
             "/health",
             "/login",
@@ -57,15 +65,12 @@ class SecurityMiddleware:
             "/assets/app.js",
             "/favicon.ico",
         }
-        needs_auth = not public and path != "/api/login" and not current_user(request) and not state.anonymous
-        if needs_auth:
-            response = (
-                JSONResponse({"error": "Authentication required"}, status_code=401)
-                if path.startswith("/api/")
-                else RedirectResponse("/login", status_code=302)
-            )
-            await response(scope, receive, send)
-            return
+        needs_auth = (
+            not public
+            and path != "/api/login"
+            and not current_user(request)
+            and (not state.anonymous or local_feature)
+        )
 
         async def send_with_security_headers(message):
             if message["type"] == "http.response.start":
@@ -86,6 +91,26 @@ class SecurityMiddleware:
                 message["headers"] = headers
             await send(message)
 
+        if needs_auth:
+            response = (
+                JSONResponse({"error": "Authentication required"}, status_code=401)
+                if path.startswith("/api/")
+                else RedirectResponse("/login", status_code=302)
+            )
+            await response(scope, receive, send_with_security_headers)
+            return
+
+        if local_feature and request.method == "POST":
+            roles = ("lead",) if path.endswith("/signoff") else ("lead", "reviewer")
+            if not role_at_least(current_user(request), *roles):
+                response = JSONResponse({"detail": "Role cannot write this annotation"}, status_code=403)
+                await response(scope, receive, send_with_security_headers)
+                return
+            if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                response = JSONResponse({"detail": "Content-Type must be application/json"}, status_code=415)
+                await response(scope, receive, send_with_security_headers)
+                return
+
         await self.app(scope, receive, send_with_security_headers)
 
 
@@ -96,6 +121,15 @@ class Credentials(BaseModel):
 
 class SyncRequest(BaseModel):
     repo: str
+
+
+class SignoffRequest(BaseModel):
+    category: Literal["bootstrap", "emergency", "accepted_risk", "false_positive"]
+    reason: StrictStr = Field(min_length=10, max_length=500)
+
+
+class NoteRequest(BaseModel):
+    body: StrictStr = Field(min_length=1, max_length=500)
 
 
 def create_app(
@@ -110,14 +144,29 @@ def create_app(
                 "No configured users. Add a password hash to config/team.toml or set "
                 "HELM_ALLOW_ANONYMOUS=1 for development."
             )
-        app.state.sync_service.start()
+        if not app.state.demo:
+            app.state.sync_service.start()
         try:
             yield
         finally:
             app.state.sync_service.stop()
 
     app = FastAPI(title="Helm", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    app.state.store = store or Store()
+    snapshot = os.getenv("HELM_DEMO_SNAPSHOT", "")
+    app.state.demo = bool(snapshot)
+    data_dir = Path(store.data_dir if store else os.getenv("DATA_DIR", "./data"))
+    if snapshot:
+        local_path = data_dir / "demo-local.db"
+        source_path = Path(snapshot).resolve()
+        if local_path.resolve() == source_path or (
+            local_path.exists() and source_path.exists() and local_path.samefile(source_path)
+        ):
+            raise ValueError("Demo snapshot and local annotation database must be separate files")
+    app.state.data_store = SnapshotStore(snapshot) if snapshot else None
+    app.state.store = Store(str(data_dir), filename="demo-local.db") if snapshot else store or Store()
+    app.state.local_store = app.state.store
+    if not snapshot:
+        app.state.data_store = app.state.store
     try:
         app.state.project, app.state.team = load_config(config_dir or ROOT / "config")
     except ConfigError as exc:
@@ -126,10 +175,12 @@ def create_app(
     app.state.users = {
         m["github"].lower(): m for m in app.state.team.get("member", []) if m.get("password_hash")
     }
-    app.state.github = github or GitHubClient(app.state.store)
+    app.state.github = (
+        SnapshotGitHubClient(app.state.data_store) if snapshot else github or GitHubClient(app.state.store)
+    )
     app.state.anonymous = os.getenv("HELM_ALLOW_ANONYMOUS") == "1"
     app.state.sync_service = SyncService(
-        app.state.store,
+        app.state.data_store,
         app.state.github,
         app.state.project,
         app.state.team,
@@ -244,12 +295,17 @@ def create_app(
         }
 
     def _sync_status() -> dict:
-        with app.state.store.connect() as db:
+        with app.state.data_store.connect() as db:
             rows = db.execute(
                 "SELECT repo,last_sync,last_error,request_count FROM sync_meta ORDER BY repo"
             ).fetchall()
         notices = []
-        if not app.state.github.token and app.state.sync_service.repos:
+        if app.state.demo:
+            notices.append(
+                "Offline snapshot mode: sign-offs and notes are saved only in data/demo-local.db; "
+                "live data is separate."
+            )
+        elif not app.state.github.token and app.state.sync_service.repos:
             notices.append("GitHub token is not configured; showing locally cached data only.")
         notices.extend(f"{row['repo']}: {row['last_error']}" for row in rows if row["last_error"])
         syncing = app.state.sync_service.is_running
@@ -258,6 +314,7 @@ def create_app(
         return {
             "repos": [dict(row) for row in rows],
             "last_synced": max((row["last_sync"] for row in rows if row["last_sync"]), default=None),
+            "demo": app.state.demo,
             "syncing": syncing,
             "notices": notices,
         }
@@ -278,7 +335,7 @@ def create_app(
             except GitHubError as exc:
                 errors[repository] = str(exc)
                 continue
-            with app.state.store.connect() as db:
+            with app.state.data_store.connect() as db:
                 pulls = db.execute("SELECT number,payload FROM prs WHERE repo=?", (repository,)).fetchall()
             references = []
             for row in pulls:
@@ -322,7 +379,7 @@ def create_app(
         return {"issues": issues, "errors": errors, "last_synced": _sync_status()["last_synced"]}
 
     @app.get("/api/overview")
-    async def overview():
+    async def overview(request: Request):
         repos = app.state.sync_service.repos
         records = _records(repos)
         now = datetime.now(timezone.utc)
@@ -374,7 +431,7 @@ def create_app(
 
         copilot = None
         copilot_url = os.getenv("COPILOT_URL", "").rstrip("/")
-        if copilot_url:
+        if copilot_url and not app.state.demo:
             try:
                 if not repos:
                     raise ValueError("No repository is configured")
@@ -415,6 +472,7 @@ def create_app(
                 "human": sum(not r["is_ai"] for r in open_records),
             },
             "awaiting_approval": awaiting,
+            "waiting_for_you": len(_my_reviews(request)),
             "ai_changes_this_week": {"opened": opened_this_week, "merged": merged_this_week},
             "open_issues": issues_open,
             "copilot": copilot,
@@ -445,6 +503,8 @@ def create_app(
             raise HTTPException(415, "Content-Type must be application/json")
         if not role_at_least(current_user(request), "lead"):
             raise HTTPException(403, "Lead role required")
+        if app.state.demo:
+            raise HTTPException(409, "Sync is unavailable in offline snapshot mode")
         try:
             return app.state.sync_service.sync_repo_manual(payload.repo)
         except ValueError as exc:
@@ -460,7 +520,7 @@ def create_app(
 
     def _records(repo_names: list[str]):
         result = []
-        with app.state.store.connect() as db:
+        with app.state.data_store.connect() as db:
             for repository in repo_names:
                 rows = db.execute("SELECT * FROM prs WHERE repo=?", (repository,)).fetchall()
                 for row in rows:
@@ -502,6 +562,7 @@ def create_app(
                         {
                             "repo": repository,
                             "pull": pull,
+                            "commits": commits,
                             "reviews": reviews,
                             "checks_data": checks,
                             "checks": check_summary(checks),
@@ -513,6 +574,48 @@ def create_app(
                         }
                     )
         return result
+
+    def _my_reviews(request: Request):
+        user = current_user(request)
+        return my_review_items(_records(_repo_names(None)), user["github"]) if user else []
+
+    @app.get("/api/me/reviews")
+    async def my_reviews(request: Request):
+        return {"items": _my_reviews(request)}
+
+    def _require_pull(repo: str, number: int):
+        if repo not in _repo_names(None):
+            raise HTTPException(404, "Repository is not configured")
+        with app.state.data_store.connect() as db:
+            row = db.execute("SELECT 1 FROM prs WHERE repo=? AND number=?", (repo, number)).fetchone()
+        if not row:
+            raise HTTPException(404, "Pull request is not cached")
+
+    def _local_writer(request: Request, *roles: str):
+        user = current_user(request)
+        if not user:
+            raise HTTPException(401, "Authentication required")
+        if not role_at_least(user, *roles):
+            raise HTTPException(403, "Role cannot write this annotation")
+        return user["github"]
+
+    def _reserve_write(username: str):
+        if not app.state.local_store.allow_local_write(username):
+            raise HTTPException(
+                429, "Limit of 30 local writes per minute reached", headers={"Retry-After": "60"}
+            )
+
+    @app.get("/api/prs/{repo:path}/{number}/notes")
+    async def pr_notes(repo: str, number: int):
+        _require_pull(repo, number)
+        return {"notes": app.state.local_store.notes(repo, number)}
+
+    @app.post("/api/prs/{repo:path}/{number}/notes", status_code=201)
+    async def add_pr_note(repo: str, number: int, payload: NoteRequest, request: Request):
+        username = _local_writer(request, "lead", "reviewer")
+        _require_pull(repo, number)
+        _reserve_write(username)
+        return app.state.local_store.add_note(repo, number, username, payload.body)
 
     @app.get("/api/prs/board")
     async def prs_board(repo: str | None = None, ai: int = 0):
@@ -539,6 +642,7 @@ def create_app(
                     "approvals": approvals,
                     "url": pull.get("html_url", ""),
                     "updated_at": pull.get("updated_at"),
+                    "note_count": app.state.local_store.note_count(record["repo"], pull["number"]),
                 }
             )
         for cards in columns.values():
@@ -571,7 +675,7 @@ def create_app(
             where.append("created_at<?")
             params.append(before)
         params.append(limit + 1)
-        with app.state.store.connect() as db:
+        with app.state.data_store.connect() as db:
             rows = db.execute(
                 f"SELECT * FROM events WHERE {' AND '.join(where)} ORDER BY created_at DESC LIMIT ?", params
             ).fetchall()
@@ -590,7 +694,12 @@ def create_app(
             for row in rows
         ]
         copilot_url = os.getenv("COPILOT_URL", "").rstrip("/")
-        if copilot_url and (actor in {"all", "ai"}) and kind in {None, "copilot_failure"}:
+        if (
+            not app.state.demo
+            and copilot_url
+            and (actor in {"all", "ai"})
+            and kind in {None, "copilot_failure"}
+        ):
             for repository in repo_names:
                 try:
                     response = httpx.get(
@@ -645,6 +754,7 @@ def create_app(
             )
             if verdict and result["verdict"] != verdict:
                 continue
+            history = app.state.local_store.signoffs(record["repo"], pull["number"])
             rows.append(
                 {
                     "repo": record["repo"],
@@ -654,6 +764,8 @@ def create_app(
                     "url": pull.get("html_url", ""),
                     "merged_at": pull.get("merged_at"),
                     "verdict": result["verdict"],
+                    "signoff": history[-1] if history else None,
+                    "signoff_history": history,
                     "reasons": result["reasons"],
                     "required": record["required"],
                     "approvals": record["approvals"],
@@ -673,6 +785,18 @@ def create_app(
         _require_audit_role(request)
         return {"entries": _audit_rows(repo, verdict)}
 
+    @app.post("/api/audit/{repo:path}/{pr}/signoff", status_code=201)
+    async def signoff(repo: str, pr: int, payload: SignoffRequest, request: Request):
+        username = _local_writer(request, "lead")
+        _require_pull(repo, pr)
+        entry = next((row for row in _audit_rows(repo, None) if row["number"] == pr), None)
+        if entry is None or entry["verdict"] not in {"violation", "unknown"}:
+            raise HTTPException(409, "Only a current violation or unknown verdict can be signed off")
+        _reserve_write(username)
+        return app.state.local_store.add_signoff(
+            repo, pr, entry["verdict"], payload.category, payload.reason, username
+        )
+
     @app.get("/api/audit.csv")
     async def audit_csv(request: Request, repo: str | None = None, verdict: str | None = None):
         _require_audit_role(request)
@@ -689,9 +813,14 @@ def create_app(
                 "reasons",
                 "required",
                 "approved_by",
+                "signoff_category",
+                "signoff_reason",
+                "signoff_by",
+                "signoff_at",
             ]
         )
         for row in _audit_rows(repo, verdict):
+            signoff = row["signoff"] or {}
             values = [
                 row["repo"],
                 row["number"],
@@ -702,6 +831,10 @@ def create_app(
                 "; ".join(row["reasons"]),
                 "; ".join(row["required"] or []),
                 "; ".join(row["approvals"]["approved_by"]),
+                signoff.get("category", ""),
+                signoff.get("reason", ""),
+                signoff.get("signed_by", ""),
+                signoff.get("created_at", ""),
             ]
             writer.writerow(
                 [f"'{value}" if str(value).startswith(("=", "+", "-", "@")) else value for value in values]

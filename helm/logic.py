@@ -292,3 +292,50 @@ def attention_items(
                 }
             )
     return items
+
+
+def my_review_items(records, username: str, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Select waiting reviews using the existing resolved approval summaries."""
+    username = username.casefold()
+    now = now or datetime.now(timezone.utc)
+    items = []
+    for record in records:
+        pull, approvals = record["pull"], record["approvals"]
+        author = pull.get("user", {}).get("login", "")
+        waiting = set(approvals["missing"]) | set(approvals["stale_by"])
+        if (
+            pull.get("state") != "open"
+            or pull.get("merged_at")
+            or author.casefold() == username
+            or username not in waiting
+        ):
+            continue
+        latest = max(
+            [_timestamp(pull.get("created_at"))]
+            + [
+                _timestamp(c.get("commit", {}).get("committer", {}).get("date"))
+                for c in record.get("commits", [])
+            ]
+        )
+        age = max(0, (now - latest).total_seconds() / 3600) if latest.year > 1 else 0
+        items.append(
+            {
+                "repo": record["repo"],
+                "number": pull["number"],
+                "title": pull.get("title", ""),
+                "author": author,
+                "age_hours": age,
+                "is_ai": record["is_ai"],
+                "ai_reasons": record["ai_reasons"],
+                "gate_status": board_column(pull, record["checks"], approvals, now),
+                "checks": record["checks"],
+                "reason": "your approval is stale after a new commit"
+                if username in approvals["stale_by"]
+                else "not reviewed yet",
+                "url": pull.get("html_url", ""),
+                "other_reviewers": sorted(
+                    (waiting | set(approvals["changes_requested_by"])) - {username, author.casefold()}
+                ),
+            }
+        )
+    return sorted(items, key=lambda item: (-item["age_hours"], item["repo"], item["number"]))

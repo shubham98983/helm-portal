@@ -6,14 +6,15 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 class Store:
-    def __init__(self, data_dir: str | None = None):
+    def __init__(self, data_dir: str | None = None, *, filename: str = "helm.sqlite3"):
         self.data_dir = Path(data_dir or os.getenv("DATA_DIR", "./data"))
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.path = self.data_dir / "helm.sqlite3"
+        self.path = self.data_dir / filename
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -58,6 +59,21 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS github_request_log (requested_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS github_request_time ON github_request_log(requested_at);
+                CREATE TABLE IF NOT EXISTS audit_signoffs (
+                    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                    verdict_at_signoff TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL,
+                    signed_by TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS signoffs_pr ON audit_signoffs(repo, pr_number, created_at, id);
+                CREATE TABLE IF NOT EXISTS pr_notes (
+                    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                    author TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS notes_pr ON pr_notes(repo, pr_number, created_at, id);
+                CREATE TABLE IF NOT EXISTS local_write_log (
+                    username TEXT NOT NULL, requested_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS local_write_user ON local_write_log(username, requested_at);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(sync_meta)")}
             if "approvers_text" not in columns:
@@ -88,3 +104,63 @@ class Store:
                 db.execute("DELETE FROM sessions WHERE id=?", (sid,))
                 return None
             return row["user"]
+
+    def add_signoff(self, repo, pr_number, verdict_at_signoff, category, reason, signed_by) -> dict:
+        created_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO audit_signoffs "
+                "(repo,pr_number,verdict_at_signoff,category,reason,signed_by,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (repo, pr_number, verdict_at_signoff, category, reason, signed_by, created_at),
+            )
+            return dict(db.execute("SELECT * FROM audit_signoffs WHERE id=?", (cursor.lastrowid,)).fetchone())
+
+    def signoffs(self, repo, pr_number) -> list[dict]:
+        with self.connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM audit_signoffs WHERE repo=? AND pr_number=? ORDER BY created_at,id",
+                    (repo, pr_number),
+                )
+            ]
+
+    def add_note(self, repo, pr_number, author, body) -> dict:
+        created_at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO pr_notes (repo,pr_number,author,body,created_at) VALUES (?,?,?,?,?)",
+                (repo, pr_number, author, body, created_at),
+            )
+            return dict(db.execute("SELECT * FROM pr_notes WHERE id=?", (cursor.lastrowid,)).fetchone())
+
+    def notes(self, repo, pr_number) -> list[dict]:
+        with self.connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM pr_notes WHERE repo=? AND pr_number=? ORDER BY created_at,id",
+                    (repo, pr_number),
+                )
+            ]
+
+    def note_count(self, repo, pr_number) -> int:
+        with self.connect() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM pr_notes WHERE repo=? AND pr_number=?", (repo, pr_number)
+            ).fetchone()[0]
+
+    def allow_local_write(self, username, now=None) -> bool:
+        """Reserve one of 30 local writes per user in a rolling minute, across processes."""
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM local_write_log WHERE requested_at <= ?", (now - 60,))
+            count = db.execute(
+                "SELECT COUNT(*) FROM local_write_log WHERE username=?", (username.casefold(),)
+            ).fetchone()[0]
+            if count >= 30:
+                return False
+            db.execute("INSERT INTO local_write_log VALUES (?,?)", (username.casefold(), now))
+            return True
