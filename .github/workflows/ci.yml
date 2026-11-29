@@ -22,3 +22,4 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/helm-jsdom" jsdom@26.1.0
           NODE_PATH="$RUNNER_TEMP/helm-jsdom/node_modules" node tests/frontend_check.cjs
+          NODE_PATH="$RUNNER_TEMP/helm-jsdom/node_modules" node tests/workflow_frontend_check.cjs

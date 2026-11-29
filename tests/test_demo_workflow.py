@@ -55,6 +55,8 @@ def test_demo_snapshot_and_local_annotations_are_isolated(workflow, monkeypatch)
                 status = (await client.get("/api/status")).json()
                 assert status["demo"]
                 assert any("snapshot" in n.lower() and "demo-local.db" in n for n in status["notices"])
+                project = (await client.get("/api/project")).json()
+                assert all(repo["metadata"]["default_branch"] == "main" for repo in project["repos"])
                 for path in (
                     "/api/project",
                     "/api/overview",

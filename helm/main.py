@@ -281,7 +281,7 @@ def create_app(
         repos = []
         for repo in profile.get("repo", []):
             item = dict(repo)
-            if app.state.github.token:
+            if app.state.demo or app.state.github.token:
                 try:
                     item["metadata"] = app.state.github.repo_metadata(repo["full_name"])
                 except GitHubError as exc:

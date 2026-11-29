@@ -1,6 +1,6 @@
 const app = document.getElementById('app');
 const pages = [
-  ['home', 'Home'], ['work', 'Work'], ['pull-requests', 'Pull requests'], ['activity', 'Activity'],
+  ['home', 'Home'], ['work', 'Work'], ['pull-requests', 'Pull requests'], ['my-reviews', 'My reviews'], ['activity', 'Activity'],
   ['team', 'Team'], ['project', 'Project'], ['audit', 'Audit'],
 ];
 const boardColumns = [
@@ -61,7 +61,7 @@ function login(message = '') {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     try {
-      await api('/api/login', { method: 'POST', body: JSON.stringify({ username: form.username.value, password: form.password.value }) });
+      await api('/api/login', { method: 'POST', body: JSON.stringify({ username: form.elements.namedItem('username').value, password: form.elements.namedItem('password').value }) });
       location.hash = '#/home';
       render();
     } catch (error) { login(error.message); }
@@ -190,7 +190,92 @@ function approvalsText(approvals) {
   return `${count} of ${total} approved${approvals.missing.length ? `, waiting on ${approvals.missing.join(', ')}` : ''}`;
 }
 
-function prCard(pull) {
+function reminderButton(pull, names = []) {
+  names = [...new Set(names)];
+  if (!names.length) return null;
+  const group = el('div', undefined, 'reminder-control');
+  const button = el('button', 'Copy reminder', 'secondary copy-reminder'); button.type = 'button';
+  const status = el('span', '', 'muted'); status.setAttribute('role', 'status');
+  button.addEventListener('click', async () => {
+    const message = `Hi ${names.join(', ')}, PR #${pull.number} '${pull.title}' is waiting for your review: ${pull.url}`;
+    try {
+      await navigator.clipboard.writeText(message); status.textContent = 'Reminder copied';
+    } catch {
+      group.querySelector('.copy-fallback')?.remove();
+      const fallback = el('div', undefined, 'copy-fallback');
+      const field = document.createElement('textarea'); field.value = message; field.readOnly = true;
+      field.setAttribute('aria-label', 'Reminder text');
+      fallback.append(el('p', 'Copy this reminder and share it yourself.', 'muted'), field); group.append(fallback);
+      field.focus(); field.select();
+      let copied = false;
+      try { copied = Boolean(document.execCommand?.('copy')); } catch {}
+      status.textContent = copied ? 'Reminder copied' : 'Select and copy the reminder text';
+    }
+  });
+  group.append(button, status); return group;
+}
+
+function notesControl(pull, me) {
+  const root = el('section', undefined, 'notes-control');
+  const button = el('button', `Notes (${pull.note_count || 0})`, 'secondary notes-toggle'); button.type = 'button';
+  button.setAttribute('aria-expanded', 'false');
+  let panel;
+  button.addEventListener('click', async () => {
+    if (panel) {
+      panel.hidden = !panel.hidden; button.setAttribute('aria-expanded', String(!panel.hidden)); return;
+    }
+    panel = el('div', undefined, 'notes-panel'); root.append(panel); button.setAttribute('aria-expanded', 'true');
+    const endpoint = `/api/prs/${pull.repo}/${pull.number}/notes`;
+    const load = async () => {
+      const data = await api(endpoint), notes = data.notes || [];
+      panel.replaceChildren(el('h4', 'PR notes'));
+      const entries = el('ol', undefined, 'notes-list');
+      notes.forEach((note) => {
+        const row = el('li'); row.append(el('p', `${note.author} · ${note.created_at}`, 'muted'), el('p', note.body, 'note-body'));
+        entries.append(row);
+      });
+      panel.append(entries); if (!notes.length) panel.append(el('p', 'No notes yet.', 'muted'));
+      button.textContent = `Notes (${notes.length})`;
+      if (!['lead', 'reviewer'].includes(me.role)) return;
+      const form = el('form', undefined, 'note-form'), field = document.createElement('textarea');
+      field.id = `note-${pull.repo.replaceAll('/', '-')}-${pull.number}`; field.name = 'body';
+      field.required = true; field.minLength = 1; field.maxLength = 500; field.rows = 3;
+      const label = el('label', 'Add a note'); label.htmlFor = field.id;
+      const save = el('button', 'Save note', 'primary'); save.type = 'submit';
+      const status = el('p', '', 'muted'); status.setAttribute('role', 'status');
+      form.append(label, field, save, status);
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault(); if (!form.reportValidity()) return; save.disabled = true;
+        try { await api(endpoint, { method: 'POST', body: JSON.stringify({ body: field.value }) }); await load(); }
+        catch (error) { status.textContent = error.message; }
+        finally { save.disabled = false; }
+      });
+      panel.append(form);
+    };
+    try { await load(); } catch (error) { panel.append(el('p', error.message, 'error-banner')); }
+  });
+  root.append(button); return root;
+}
+
+async function renderMyReviews(content) {
+  const data = await api('/api/me/reviews'), items = data.items || [];
+  if (!items.length) { content.append(el('p', 'Nothing is waiting for you', 'empty-state')); return; }
+  const rows = el('div', undefined, 'review-list');
+  items.forEach((pull) => {
+    const row = el('article', undefined, 'card review-row');
+    row.append(el('h3', `#${pull.number} ${pull.title}`), el('p', `${pull.repo} · ${pull.author}`, 'muted'),
+      el('p', `${Number(pull.age_hours).toFixed(1)} hours waiting`, 'review-age'));
+    if (pull.is_ai) row.append(el('span', `AI · ${(pull.ai_reasons || []).join(', ')}`, 'tag ai-badge'));
+    row.append(el('span', pull.gate_status, 'tag gate-status'), el('span', pull.checks.overall, `check-chip ${pull.checks.overall}`),
+      el('p', pull.reason, 'review-reason'));
+    const actions = el('div', undefined, 'review-actions'); actions.append(safeGitHubLink(pull.url, 'Review on GitHub'));
+    const reminder = reminderButton(pull, pull.other_reviewers); if (reminder) actions.append(reminder);
+    row.append(actions); rows.append(row);
+  });
+  content.append(rows);
+}
+
+function prCard(pull, me, awaitingReview = true) {
   const box = el('article', undefined, 'card pr-card');
   const title = el('h3'); title.append(safeGitHubLink(pull.url, `#${pull.number} ${pull.title}`));
   box.append(title, el('p', `${pull.repo} · ${pull.author}`, 'muted'), el('p', pull.branch, 'branch'));
@@ -202,6 +287,11 @@ function prCard(pull) {
   if (pull.approvals.changes_requested_by.length) {
     box.append(el('p', `Changes requested by ${pull.approvals.changes_requested_by.join(', ')}`, 'warning'));
   }
+  const blockers = [...pull.approvals.missing, ...pull.approvals.stale_by, ...pull.approvals.changes_requested_by]
+    .filter((name) => ![me.username, pull.author].some((user) => String(user).toLowerCase() === name.toLowerCase()));
+  const reminder = awaitingReview ? reminderButton(pull, blockers) : null;
+  if (reminder) box.append(reminder);
+  box.append(notesControl(pull, me));
   return box;
 }
 
@@ -216,7 +306,7 @@ async function renderBoard(content, me) {
     boardColumns.forEach(([key, label]) => {
       const column = el('section', undefined, 'board-column');
       column.append(el('h2', label), el('span', String(data.columns[key].length), 'column-count'));
-      data.columns[key].forEach((pull) => column.append(prCard(pull)));
+      data.columns[key].forEach((pull) => column.append(prCard(pull, me, key !== 'done')));
       if (!data.columns[key].length) column.append(el('p', 'No pull requests', 'muted'));
       board.append(column);
     });
@@ -324,6 +414,7 @@ async function renderHome(content) {
     ['Main branch CI', ci ? `${ci.conclusion || ci.status} · ${ci.age || ''}` : 'No data', ci?.html_url],
     ['Open pull requests', `${data.open_prs.ai} AI · ${data.open_prs.human} human`, '#/pull-requests'],
     ['Awaiting approval', String(data.awaiting_approval), '#/pull-requests'],
+    [`Waiting for you: ${data.waiting_for_you || 0}`, 'Your review queue', '#/my-reviews'],
     ['AI changes this week', `${data.ai_changes_this_week.opened} opened · ${data.ai_changes_this_week.merged} merged`, '#/audit'],
     ['Open issues', String(data.open_issues), '#/work'],
   ];
@@ -395,9 +486,39 @@ async function renderActivity(content) {
   content.append(filter, feed, load); await fetchEvents(true);
 }
 
-async function renderAudit(content) {
+function signoffDescription(entry) {
+  return `Signed off by ${entry.signed_by} (${entry.category}) on ${entry.created_at}: ${entry.reason}`;
+}
+
+function signoffForm(item, refresh) {
+  const form = el('form', undefined, 'signoff-form'), category = document.createElement('select');
+  category.id = `category-${item.repo.replaceAll('/', '-')}-${item.number}`;
+  ['bootstrap', 'emergency', 'accepted_risk', 'false_positive'].forEach((value) => {
+    const option = el('option', value.replaceAll('_', ' ')); option.value = value; category.append(option);
+  });
+  const categoryLabel = el('label', 'Category'); categoryLabel.htmlFor = category.id;
+  const reason = document.createElement('textarea'); reason.name = 'reason'; reason.required = true;
+  reason.minLength = 10; reason.maxLength = 500; reason.rows = 3; reason.id = `reason-${category.id}`;
+  const reasonLabel = el('label', 'Reason (10–500 characters)'); reasonLabel.htmlFor = reason.id;
+  const save = el('button', 'Save local sign-off', 'primary'); save.type = 'submit';
+  const status = el('p', '', 'muted'); status.setAttribute('role', 'status');
+  form.append(categoryLabel, category, reasonLabel, reason, save, status);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); if (!form.reportValidity()) return; save.disabled = true;
+    try {
+      await api(`/api/audit/${item.repo}/${item.number}/signoff`, {method:'POST',
+        body:JSON.stringify({category:category.value,reason:reason.value})});
+      await refresh();
+    } catch (error) { status.textContent = error.message; }
+    finally { save.disabled = false; }
+  });
+  return form;
+}
+
+async function renderAudit(content, me) {
   const project = await api('/api/project'), controls = el('div', undefined, 'filters');
   let repo = '', verdict = '';
+  const summary = el('p', '', 'audit-summary');
   const tableWrap = el('div', undefined, 'table-wrap');
   const table = document.createElement('table');
   const head = document.createElement('thead'), headerRow = document.createElement('tr');
@@ -407,15 +528,31 @@ async function renderAudit(content) {
   const refresh = async () => {
     const params = new URLSearchParams(); if (repo) params.set('repo', repo); if (verdict) params.set('verdict', verdict);
     const data = await api(`/api/audit?${params}`); body.replaceChildren();
+    const violations = data.entries.filter((item) => item.verdict === 'violation');
+    summary.textContent = `${violations.length} violations, ${violations.filter((item) => item.signoff).length} signed off`;
     data.entries.forEach((item) => {
       const row = document.createElement('tr'), pr = document.createElement('td');
       pr.append(safeGitHubLink(item.url, `#${item.number} ${item.title}`));
-      row.append(pr, el('td', item.author), el('td', item.merged_at), el('td', item.verdict, `verdict ${item.verdict}`));
+      const verdictCell = el('td'); verdictCell.append(el('span', item.verdict, `verdict ${item.verdict}`));
+      if (item.signoff) verdictCell.append(el('p', signoffDescription(item.signoff), 'signoff-description'));
+      row.append(pr, el('td', item.author), el('td', item.merged_at), verdictCell);
       const detailsCell = document.createElement('td'), details = document.createElement('details');
       details.append(el('summary', 'Review and audit details'), el('p', item.reasons.join('; ') || 'No violations'));
       details.append(el('p', `Required: ${(item.required || []).join(', ') || 'unknown'}`));
       item.reviews.forEach((review) => details.append(el('p', `${review.user?.login || 'Unknown'} · ${review.state} · ${review.submitted_at || 'timestamp unavailable'}`)));
-      detailsCell.append(details); row.append(detailsCell); body.append(row);
+      detailsCell.append(details);
+      if (item.signoff_history?.length) {
+        const history = el('details', undefined, 'signoff-history');
+        history.append(el('summary', `Sign-off history (${item.signoff_history.length})`));
+        item.signoff_history.forEach((entry) => history.append(el('p', signoffDescription(entry))));
+        detailsCell.append(history);
+      }
+      if (me.role === 'lead' && ['violation', 'unknown'].includes(item.verdict)) {
+        const editor = el('details', undefined, 'signoff-editor');
+        editor.append(el('summary', item.signoff ? 'Add another sign-off' : 'Sign off locally'), signoffForm(item, refresh));
+        detailsCell.append(editor);
+      }
+      row.append(detailsCell); body.append(row);
     });
     if (!data.entries.length) {
       const row = document.createElement('tr'), cell = el('td', 'No audit entries yet.', 'empty-state');
@@ -430,7 +567,7 @@ async function renderAudit(content) {
   verdictSelect.addEventListener('change', () => { verdict = verdictSelect.value; refresh(); }); controls.append(verdictSelect);
   const csvLink = el('a', 'Download CSV', 'secondary'); csvLink.href = '/api/audit.csv';
   csvLink.addEventListener('click', (event) => { if (repo || verdict) { event.preventDefault(); location.href = `/api/audit.csv?${new URLSearchParams({ ...(repo ? { repo } : {}), ...(verdict ? { verdict } : {}) })}`; } });
-  controls.append(csvLink); content.append(controls, tableWrap); await refresh();
+  controls.append(csvLink); content.append(controls, summary, tableWrap); await refresh();
 }
 
 async function render() {
@@ -466,8 +603,9 @@ async function render() {
     if (key === 'team') await renderTeam(content);
     else if (key === 'project') await renderProject(content);
     else if (key === 'pull-requests') await renderBoard(content, me);
+    else if (key === 'my-reviews') await renderMyReviews(content);
     else if (key === 'activity') await renderActivity(content);
-    else if (key === 'audit') await renderAudit(content);
+    else if (key === 'audit') await renderAudit(content, me);
     else if (key === 'home') await renderHome(content);
     else if (key === 'work') await renderWork(content);
     else content.append(el('div', `${pages.find((page) => page[0] === key)?.[1] || 'Page'} coming next`, 'placeholder'));
